@@ -8,6 +8,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-30
+
 ### Fixed
 
 - **Android: a wake reaches Elixir after Android reclaimed the app's
