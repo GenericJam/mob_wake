@@ -177,9 +177,10 @@ object MobWakeBridge : MobActivityAware {
 
     /**
      * Called by MobWakeWorker, once the app is ready, to hand control to BEAM
-     * and await the result for at most timeoutMs.
+     * and await the result for at most timeoutMs. handlerMs is what the
+     * handler may take (Elixir's timeout for the trigger).
      */
-    suspend fun awaitBeamDispatch(identifier: String, timeoutMs: Long): ListenableWorker.Result {
+    suspend fun awaitBeamDispatch(identifier: String, timeoutMs: Long, handlerMs: Long): ListenableWorker.Result {
         val deferred = CompletableDeferred<ListenableWorker.Result>()
 
         // One dispatch per identifier at a time: completeWork is keyed by
@@ -195,6 +196,12 @@ object MobWakeBridge : MobActivityAware {
             if (left <= 0 || withTimeoutOrNull(left) { prior.await() } == null) {
                 return ListenableWorker.Result.retry()
             }
+            // The wait spent this Worker's budget: with less left than the
+            // handler may take, its result could arrive after the budget and
+            // be recorded as a failure. Let WorkManager run it again instead.
+            if (deadline - SystemClock.elapsedRealtime() < handlerMs) {
+                return ListenableWorker.Result.retry()
+            }
         }
 
         // Ship to BEAM. The Zig thunk either enif_sends immediately or
@@ -206,10 +213,10 @@ object MobWakeBridge : MobActivityAware {
             withTimeoutOrNull(maxOf(0L, deadline - SystemClock.elapsedRealtime())) { deferred.await() }
                 ?: ListenableWorker.Result.failure()
         } finally {
-            // Clean up under try/finally so a WorkManager cancellation
-            // (ExistingWorkPolicy.REPLACE by a later schedule call,
-            // battery-optimization kill, or coroutine cancellation for
-            // any other reason) doesn't LEAK the deferred in pendingWork.
+            // Clean up under try/finally so a WorkManager stop (a
+            // battery-optimization kill, a constraint lost, or coroutine
+            // cancellation for any other reason; schedules never cancel a
+            // running Worker) doesn't LEAK the deferred in pendingWork.
             // A leaked entry causes every subsequent Worker for the
             // same identifier to hit putIfAbsent's collision branch
             // and return Result.retry() forever. Physical device caught
@@ -249,24 +256,29 @@ object MobWakeBridge : MobActivityAware {
     // now runs in the process a Worker started, schedules its wakes), one
     // cancelled after can't report its handler's result.
     //
-    // Each schedule takes the identifier's next generation, stores it
-    // (SharedPreferences, committed) as the latest, and enqueues its request
-    // as unique work "<identifier>#<generation>" carrying the generation. It
-    // then cancels the previous generation's work unless a Worker for it is
-    // running in this process, plus the plain "<identifier>" earlier
-    // mob_wake releases used. A Worker that fires checks its generation
-    // against the stored latest and, when a newer schedule exists, finishes
-    // with success without delivering: the newer schedule supersedes it.
+    // Each schedule reserves the identifier's next generation (a counter,
+    // committed first and never reused, so no two requests share a work
+    // name), enqueues its request as unique work "<identifier>#<generation>"
+    // carrying the generation, and only once WorkManager has stored it
+    // commits that generation as the identifier's latest. Then it cancels the
+    // previous latest's work unless a Worker for it is running in this
+    // process, plus the plain "<identifier>" earlier mob_wake releases used.
+    // A Worker that fires checks its generation against the stored latest
+    // and, when a newer schedule exists, finishes with success without
+    // delivering: the newer schedule supersedes it.
     //
     // Invariants, at every point the process can die:
-    //   * A schedule is in WorkManager's store, and its generation is the
-    //     stored latest, when scheduleWork returns true; nothing acknowledged
+    //   * When scheduleWork returns true the request is in WorkManager's
+    //     store and its generation is the stored latest; nothing acknowledged
     //     waits in memory.
+    //   * The latest only ever names stored work, so a failed or interrupted
+    //     schedule leaves the previous one deliverable. The worst a failure
+    //     between the enqueue and the latest's commit can cause is a
+    //     duplicate delivery (both generations count as current).
     //   * No schedule replaces or cancels a running Worker.
-    //   * Only the latest generation's wake delivers once it fires; any older
-    //     work still pending (a cancel lost to process death, a Worker that
-    //     died mid-run and is rerun after a newer schedule) finds itself stale
-    //     when it fires.
+    //   * Once the latest's Worker fires, older work still pending (a cancel
+    //     lost to process death, a Worker that died mid-run and is rerun after
+    //     a newer schedule) is stale when it fires and doesn't deliver.
     // Delivery is at least once: a Worker that dies mid-handler is rerun and
     // delivers again when no newer schedule exists.
     private val scheduleLock = Any()
@@ -279,8 +291,11 @@ object MobWakeBridge : MobActivityAware {
     /** Whether a Worker of generation is superseded, given the stored latest. */
     internal fun isStale(generation: Long, latest: Long) = generation < latest
 
+    private fun latestKey(identifier: String) = "latest:$identifier"
+    private fun reservedKey(identifier: String) = "reserved:$identifier"
+
     private fun latestGeneration(ctx: Context, identifier: String): Long =
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(identifier, 0L)
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(latestKey(identifier), 0L)
 
     /** MobWakeWorker, when it fires. False: superseded, finish without delivering. */
     fun workerStarted(ctx: Context, identifier: String, workName: String, generation: Long): Boolean {
@@ -339,19 +354,23 @@ object MobWakeBridge : MobActivityAware {
         }
 
         // Under scheduleLock, so generations, enqueues and Workers starting
-        // are ordered. The generation is committed before the enqueue and the
-        // enqueue awaited, so Elixir hears :ok only for a stored schedule (the
-        // schedule NIF runs on a dirty IO scheduler for these waits). The
-        // cancels are best effort: older work that survives one is stale when
-        // it fires.
+        // are ordered. Every step is awaited or its commit checked, so Elixir
+        // hears :ok only for a stored schedule (the schedule NIF runs on a
+        // dirty IO scheduler for these waits). The cancels are best effort:
+        // older work that survives one is stale when it fires.
         return try {
             synchronized(scheduleLock) {
                 val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                val generation = prefs.getLong(identifier, 0L) + 1
-                prefs.edit().putLong(identifier, generation).commit()
+                val previous = prefs.getLong(latestKey(identifier), 0L)
+                val generation = prefs.getLong(reservedKey(identifier), previous) + 1
+                if (!prefs.edit().putLong(reservedKey(identifier), generation).commit()) {
+                    Log.w(TAG, "schedule $identifier failed: could not reserve a generation")
+                    return false
+                }
                 val input = Data.Builder()
                     .putString(KEY_IDENTIFIER, identifier)
                     .putLong(KEY_GENERATION, generation)
+                    .putString(KEY_TRIGGER, trigger)
                     .build()
                 val wm = WorkManager.getInstance(ctx)
                 wm.enqueueUniqueWork(
@@ -359,13 +378,23 @@ object MobWakeBridge : MobActivityAware {
                     ExistingWorkPolicy.REPLACE,
                     builder.setInputData(input).build()
                 ).result.get()
-                listOf(workName(identifier, generation - 1), identifier)
+                if (!prefs.edit().putLong(latestKey(identifier), generation).commit()) {
+                    // Stored but not the latest: it and the previous one both
+                    // deliver. A duplicate, which at-least-once allows.
+                    Log.w(TAG, "schedule $identifier: stored, but could not record it as the latest")
+                    return false
+                }
+                listOf(workName(identifier, previous), identifier)
                     .filter { it !in runningWork }
                     .forEach { wm.cancelUniqueWork(it) }
             }
             true
         } catch (e: java.util.concurrent.ExecutionException) {
             Log.w(TAG, "schedule $identifier failed: ${e.cause}")
+            false
+        } catch (e: IllegalStateException) {
+            // WorkManager.getInstance before WorkManager can initialise.
+            Log.w(TAG, "schedule $identifier failed: $e")
             false
         }
     }
@@ -374,6 +403,16 @@ object MobWakeBridge : MobActivityAware {
     // The schedule generation a request carries; absent (0) in work an
     // earlier mob_wake enqueued.
     const val KEY_GENERATION = "mob_wake_generation"
+    const val KEY_TRIGGER = "mob_wake_trigger"
+
+    /**
+     * How long a trigger's handler may run: Mob.Wake's default Elixir
+     * timeouts (refresh 25 s, processing 240 s). An app that raises them in
+     * `config :mob_wake, :timeouts` isn't seen here. Work from an earlier
+     * mob_wake carries no trigger and gets the longer one.
+     */
+    fun handlerBudgetMs(trigger: String?): Long = if (trigger == "refresh") 25_000L else 240_000L
+
     // Server-side FCM data-message convention: the identifier lives under
     // this data-map key. Mirrors iOS's userInfo["mob_wake_id"].
     const val KEY_FCM_ID = "mob_wake_id"
@@ -426,7 +465,8 @@ class MobWakeWorker(
             if (!ready) return ListenableWorker.Result.retry()
 
             val remaining = BUDGET_MS - (SystemClock.elapsedRealtime() - started)
-            return MobWakeBridge.awaitBeamDispatch(identifier, remaining)
+            val handlerMs = MobWakeBridge.handlerBudgetMs(inputData.getString(MobWakeBridge.KEY_TRIGGER))
+            return MobWakeBridge.awaitBeamDispatch(identifier, remaining, handlerMs)
         } finally {
             MobWakeBridge.workerFinished(name)
         }

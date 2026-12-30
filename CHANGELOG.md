@@ -30,10 +30,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
   Worker when the app's `on_start/0` (which now runs in the process a
   Worker started) or the handler itself scheduled the same identifier:
   before delivery the wake was lost, after it the handler's result never
-  reached WorkManager. Each schedule now gets the identifier's next
-  generation, stored before it is enqueued as WorkManager work
-  `<identifier>#<generation>`; it cancels the previous generation unless
-  that one's Worker is running. A Worker whose generation is no longer the
+  reached WorkManager. Each schedule now reserves the identifier's next
+  generation, enqueues WorkManager work `<identifier>#<generation>`, and
+  only once that is stored records it as the latest; it then cancels the
+  previous latest unless that one's Worker is running. A schedule that
+  fails partway leaves the previous one in place and answers
+  `{:error, :submit_failed}`. A Worker whose generation is no longer the
   latest when it fires (a cancel lost to process death, a rerun after a
   newer schedule) finishes without delivering, so the latest schedule wins
   and no running Worker is cancelled. `Mob.Wake.schedule/2` answers `:ok`
@@ -41,7 +43,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
   point after (the schedule NIF runs on a dirty IO scheduler for that wait).
 - **Android: a wake that comes due while the same identifier's handler runs
   waits for it**, then delivers, instead of returning `Result.retry()` into
-  WorkManager's exponential backoff (30 s, 60 s, …).
+  WorkManager's exponential backoff (30 s, 60 s, …). If the wait leaves it
+  less time than its handler may take (the default Elixir timeout for the
+  trigger), it asks WorkManager to run it again instead.
 - **Identifiers can't contain `#`** (`Mob.Wake.register/3` raises
   `ArgumentError`; a `config :mob_wake, :tasks` entry is skipped with a
   warning), since Android names schedules `<identifier>#<generation>`.
