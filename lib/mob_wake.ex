@@ -203,9 +203,16 @@ defmodule MobWake do
     platform-specific reliability signals
   * `Mob.Wake.pending/0` — inventory of pending fires
 
+  ## Delivery
+
+  At least once: make handlers idempotent. On Android a job whose process
+  dies while its handler runs is run again (unless the identifier has been
+  scheduled since, which supersedes it). Identifiers can't contain `#`.
+
   ## Requirements
 
-  * mob `~> 0.9 and >= 0.9.15`
+  * mob `~> 0.9 and >= 0.9.49`; on Android, mob_dev 0.7.47+ (which
+    generates the `io.mob.plugin.MobRuntime` the worker starts the app with)
   * iOS: BackgroundTasks + UserNotifications frameworks (declared in the
     plugin manifest). BGTaskScheduler identifiers land in Info.plist
     from mob_new codegen based on `config :mob_wake, :tasks`.

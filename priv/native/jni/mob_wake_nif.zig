@@ -453,7 +453,9 @@ const nif_funcs = [_]erts.ErlNifFunc{
     .{ .name = "complete_task", .arity = 2, .fptr = nif_complete_task, .flags = 0 },
     .{ .name = "complete_push", .arity = 2, .fptr = nif_complete_push_noop, .flags = 0 },
     .{ .name = "platform_signal", .arity = 0, .fptr = nif_platform_signal, .flags = 0 },
-    .{ .name = "schedule", .arity = 5, .fptr = nif_schedule, .flags = 0 },
+    // Dirty IO: MobWakeBridge.scheduleWork waits until WorkManager has stored
+    // the request before it answers (MOB-638), a database write.
+    .{ .name = "schedule", .arity = 5, .fptr = nif_schedule, .flags = erts.ERL_NIF_DIRTY_JOB_IO_BOUND },
 };
 
 var nif_entry: erts.ErlNifEntry = .{

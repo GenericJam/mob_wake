@@ -6,6 +6,62 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **Android: a wake reaches Elixir after Android reclaimed the app's
+  process** (MOB-638, GenericJam/mob#315). WorkManager starts a new process
+  for the job alone, with no activity, and the worker died with
+  `UnsatisfiedLinkError` on `nativeDeliverWake`: nothing had loaded the
+  app's native library or started the BEAM. `MobWakeWorker` now starts the
+  app's runtime through `io.mob.plugin.MobRuntime.ensureStarted` and waits
+  (up to 2 minutes, off the main thread) until the app's `on_start/0` has
+  returned before delivering, so a handler registered there exists; if the
+  app isn't ready in time the job returns `Result.retry()`. The wait counts
+  against the worker's 9-minute dispatch budget, and a start that failed in
+  the process answers at once. `MobWakeFcmService` does the same for data
+  messages and token refreshes, within 8 seconds counting the runtime's
+  setup (dropped after that). `Mob.Wake.schedule/2` and `platform_signal/0` find
+  the application context through `MobRuntime` in a process another
+  plugin's background entry point started.
+- **Android: scheduling an identifier while its Worker runs no longer
+  cancels that Worker.** `ExistingWorkPolicy.REPLACE` cancelled the running
+  Worker when the app's `on_start/0` (which now runs in the process a
+  Worker started) or the handler itself scheduled the same identifier:
+  before delivery the wake was lost, after it the handler's result never
+  reached WorkManager. Each schedule now reserves the identifier's next
+  generation, enqueues WorkManager work `<identifier>#<generation>`, and
+  only once that is stored records it as the latest; it then cancels the
+  previous latest unless that one's Worker is running. A schedule that
+  fails partway leaves the previous one in place and answers
+  `{:error, :submit_failed}`; one that fails after its work was stored may
+  still fire once, alongside the previous one. A Worker whose generation is no longer the
+  latest when it fires (a cancel lost to process death, a rerun after a
+  newer schedule) finishes without delivering, so the latest schedule wins
+  and no running Worker is cancelled. `Mob.Wake.schedule/2` answers `:ok`
+  only once the request is stored, so it survives the process dying at any
+  point after (the schedule NIF runs on a dirty IO scheduler for that wait).
+- **Android: a wake that comes due while the same identifier's handler runs
+  waits for it**, then delivers, instead of returning `Result.retry()` into
+  WorkManager's exponential backoff (30 s, 60 s, …). If the wait leaves it
+  less time than its handler may take (the default Elixir timeout for the
+  trigger), it asks WorkManager to run it again instead.
+- **Identifiers can't contain `#`** (`Mob.Wake.register/3` raises
+  `ArgumentError`; a `config :mob_wake, :tasks` entry is skipped with a
+  warning), since Android names schedules `<identifier>#<generation>`.
+
+### Changed
+
+- **Delivery is at least once; handlers must be idempotent.** A Worker
+  whose process dies mid-handler is rerun by WorkManager and delivers
+  again, unless a newer schedule for the identifier exists by then.
+- Requires mob 0.9.49+ (`MobRuntime`'s native entry points and
+  `Mob.App.mark_ready/0`; `mix.exs` and the manifest's `mob_version`) and,
+  on Android, mob_dev 0.7.47+ (which generates `MobRuntime`; an older one
+  fails the app's Android build on an unresolved reference). CI builds
+  against mob's master (`MOB_PATH=../mob`) until 0.9.49 is on Hex.
+
 ## [0.1.2] - 2026-10-09
 
 ### Added
