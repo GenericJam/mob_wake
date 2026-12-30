@@ -36,11 +36,15 @@ If your feature genuinely requires guaranteed periodic execution — accounting 
 ```elixir
 def deps do
   [
-    {:mob,      "~> 0.9 and >= 0.9.15"},
+    {:mob,      "~> 0.9 and >= 0.9.49"},
     {:mob_wake, "~> 0.1"}
   ]
 end
 ```
+
+On Android the app also needs mob_dev 0.7.47 or later, which generates the
+`io.mob.plugin.MobRuntime` the worker starts the app with (see "Android: when
+the app's process is gone" below).
 
 In `mob.exs`:
 
@@ -79,6 +83,24 @@ defmodule MyApp.BackgroundJobs do
   end
 end
 ```
+
+## Android: when the app's process is gone
+
+Android reclaims a backgrounded app's process whenever it needs the memory.
+When a scheduled wake (or an FCM data message) arrives after that, Android
+starts a new process for the worker alone, with no activity. The worker
+starts the app's runtime itself (`MobRuntime.ensureStarted`, mob 0.9.49 /
+mob_dev 0.7.47), waits until your app's `on_start/0` has returned, and only
+then delivers the wake, so a handler you register in `on_start/0` with
+`Mob.Wake.register/3` is in place. Your app boots as it does on a normal
+launch, minus the window: `on_start/0` runs and the root screen mounts, and
+opening the app during or after the wake shows that screen on the same BEAM.
+
+The worker waits up to 2 minutes for the app (the first start after an
+install or update also unpacks the runtime) and asks WorkManager to retry
+the job if it doesn't get there; that includes an `on_start/0` that raises
+or never returns. An FCM message waits up to 8 seconds, inside FCM's budget,
+and is dropped after that.
 
 ## AppDelegate wiring (iOS, until MOB-265 codegen lands)
 

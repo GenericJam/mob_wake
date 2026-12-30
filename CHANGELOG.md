@@ -6,6 +6,32 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **Android: a wake reaches Elixir after Android reclaimed the app's
+  process** (MOB-638, GenericJam/mob#315). WorkManager starts a new process
+  for the job alone, with no activity, and the worker died with
+  `UnsatisfiedLinkError` on `nativeDeliverWake`: nothing had loaded the
+  app's native library or started the BEAM. `MobWakeWorker` now starts the
+  app's runtime through `io.mob.plugin.MobRuntime.ensureStarted` and waits
+  (up to 2 minutes, off the main thread) until the app's `on_start/0` has
+  returned before delivering, so a handler registered there exists; if the
+  app isn't ready in time the job returns `Result.retry()`. The wait counts
+  against the worker's 9-minute dispatch budget. `MobWakeFcmService` does
+  the same for data messages and token refreshes, within 8 seconds
+  (dropped after that). `Mob.Wake.schedule/2` and `platform_signal/0` find
+  the application context through `MobRuntime` in a process another
+  plugin's background entry point started.
+
+### Changed
+
+- Requires mob 0.9.49+ (`MobRuntime`'s native entry points and
+  `Mob.App.mark_ready/0`) and, on Android, mob_dev 0.7.47+ (which generates
+  `MobRuntime`; an older one fails the app's Android build on an unresolved
+  reference).
+
 ## [0.1.2] - 2026-10-09
 
 ### Added

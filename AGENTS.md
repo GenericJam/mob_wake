@@ -34,7 +34,7 @@ The rule of thumb: whenever a doc claims a task will run, ask yourself "even for
 * `priv/mob_plugin.exs` — plugin manifest. Declares `BackgroundTasks` + `UserNotifications` frameworks on iOS, `POST_NOTIFICATIONS` on Android, empty `screens` / `nifs`. `nifs` gets populated per MOB-261..264.
 * `priv/native/ios/` — iOS NIF sources (MOB-261 + MOB-262). Objective-C, wraps BGTaskScheduler + `application(_:didReceiveRemoteNotification:fetchCompletionHandler:)`.
 * `priv/native/jni/` — Android JNI NIF sources (MOB-263 + MOB-264). Zig, exports the bridge symbols the Kotlin side calls.
-* `priv/native/android/` — Kotlin bridge (MOB-263 + MOB-264). Registers a `CoroutineWorker` for WorkManager firings + an FCM `MessagingService` subclass for data messages, both call into the NIF.
+* `priv/native/android/` — Kotlin bridge (MOB-263 + MOB-264). Registers a `CoroutineWorker` for WorkManager firings + an FCM `MessagingService` subclass for data messages, both call into the NIF. Both can run in a process Android started for them alone, after reclaiming the app's: no activity, no native library, no BEAM. They call `MobWakeBridge.startRuntime` (mob_dev's generated `io.mob.plugin.MobRuntime`: `ensureStarted` + `awaitReady`) before their first native call (MOB-638, mob#315). Any new Android entry point the OS instantiates does the same; never rely on `setActivity` having run.
 * `decisions/` — ADRs. Read `2026-09-18-mob-wake-single-vs-split.md` first.
 
 ## Cross-repo work

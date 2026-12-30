@@ -21,6 +21,7 @@
 // Coroutine flow when a Worker fires:
 //
 //   MobWakeWorker.doWork()  (suspend fn)
+//     → MobRuntime.ensureStarted + awaitReady  // the process may have no BEAM
 //     → MobWakeBridge.awaitBeamDispatch(identifier)
 //         → register a CompletableDeferred keyed by identifier
 //         → nativeDeliverWake(identifier)  // Zig NIF → BEAM
@@ -34,7 +35,10 @@ package io.mob.wake
 
 import android.app.Activity
 import android.content.Context
+import android.os.SystemClock
+import android.util.Log
 import io.mob.plugin.MobActivityAware
+import io.mob.plugin.MobRuntime
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -42,6 +46,7 @@ import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -50,6 +55,8 @@ import com.google.firebase.messaging.RemoteMessage
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
@@ -71,15 +78,36 @@ object MobWakeBridge : MobActivityAware {
     private val pendingWork = ConcurrentHashMap<String, CompletableDeferred<ListenableWorker.Result>>()
 
     // App context stash — needed for WorkManager.getInstance(context) at
-    // schedule time. Set by mob's Application init flow via the standard
-    // MobActivityAware / MobContextAware surface. If not set at
-    // schedule time, we fall back to trying to find the singleton
-    // WorkManager instance (works on API 21+ apps that opted into
-    // WorkManager's default initializer).
+    // schedule time. Set from setActivity, or by the Worker / FCM service
+    // that fired. In a process that some other plugin's background entry
+    // point started (no activity, and not ours), MobRuntime has it.
     @Volatile private var appContext: Context? = null
 
     fun setAppContext(ctx: Context) {
         appContext = ctx.applicationContext
+    }
+
+    private fun context(): Context? = appContext ?: MobRuntime.context
+
+    /**
+     * Starts the app's runtime if this process has none and waits until the
+     * app's on_start/0 has returned, at most timeoutMs. Android may start the
+     * process for a Worker or an FCM message alone, after reclaiming the
+     * app's: nothing has loaded the native library or started the BEAM then,
+     * and a native call throws UnsatisfiedLinkError (MOB-638, mob#315).
+     * Waiting for on_start/0 means a handler it registers
+     * (Mob.Wake.register/3) exists when the wake arrives. Blocks; call it off
+     * the main thread. False when the app didn't get there in time.
+     */
+    @JvmStatic
+    fun startRuntime(context: Context, timeoutMs: Long): Boolean {
+        setAppContext(context)
+        val started = SystemClock.elapsedRealtime()
+        MobRuntime.ensureStarted(context)
+        val ready = MobRuntime.awaitReady(timeoutMs)
+        val waited = SystemClock.elapsedRealtime() - started
+        if (ready) Log.i(TAG, "app ready after ${waited} ms") else Log.w(TAG, "app not ready after ${waited} ms")
+        return ready
     }
 
     /**
@@ -132,7 +160,7 @@ object MobWakeBridge : MobActivityAware {
      */
     @JvmStatic
     fun platformSignal(): Int {
-        val ctx = appContext ?: return 0  // hasContext=false, everything else 0
+        val ctx = context() ?: return 0  // hasContext=false, everything else 0
         val pm = ctx.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
             ?: return 0b10  // hasContext=true, batteryOptimized=false (unknown)
         val optimized = if (android.os.Build.VERSION.SDK_INT >= 23) {
@@ -145,8 +173,11 @@ object MobWakeBridge : MobActivityAware {
         return bits
     }
 
-    /** Called by MobWakeWorker to hand control to BEAM and await result. */
-    suspend fun awaitBeamDispatch(identifier: String): ListenableWorker.Result {
+    /**
+     * Called by MobWakeWorker, once the app is ready, to hand control to BEAM
+     * and await the result for at most timeoutMs.
+     */
+    suspend fun awaitBeamDispatch(identifier: String, timeoutMs: Long): ListenableWorker.Result {
         val deferred = CompletableDeferred<ListenableWorker.Result>()
 
         // putIfAbsent so a concurrent Worker for the same identifier
@@ -168,12 +199,10 @@ object MobWakeBridge : MobActivityAware {
         // queues for BEAM to drain at boot; either way the deferred
         // sits and waits until complete_task fires.
         nativeDeliverWake(identifier)
+        releaseSchedules(identifier)
 
         return try {
-            // 9 minutes — a bit under WorkManager's practical 10-minute
-            // upper bound for a single Worker, so we surface a timeout
-            // before WorkManager kills us and mis-attributes the failure.
-            val result = withTimeoutOrNull(9L * 60L * 1000L) { deferred.await() }
+            val result = withTimeoutOrNull(timeoutMs) { deferred.await() }
             result ?: ListenableWorker.Result.failure()
         } finally {
             // Clean up under try/finally so a WorkManager cancellation
@@ -210,6 +239,35 @@ object MobWakeBridge : MobActivityAware {
         deferred.complete(ListenableWorker.Result.retry())
     }
 
+    // Identifiers whose Worker has fired and not yet delivered: it may be
+    // starting the app (MOB-638). An app's on_start/0 commonly schedules its
+    // wakes, and REPLACE would cancel the very Worker that started the process
+    // before it delivers. A schedule for such an identifier is held and
+    // enqueued once the wake is delivered: then, as with a handler that
+    // reschedules itself, it supersedes the Worker without losing the wake.
+    private val holdLock = Any()
+    private val holding = HashSet<String>()
+    private val heldRequests = HashMap<String, OneTimeWorkRequest>()
+
+    /** MobWakeWorker, when it fires: hold schedules for identifier until releaseSchedules. */
+    fun holdSchedules(identifier: String) {
+        synchronized(holdLock) { holding.add(identifier) }
+    }
+
+    /** After the wake is delivered, or the Worker gives up: enqueue what was held. */
+    fun releaseSchedules(identifier: String) {
+        val held = synchronized(holdLock) {
+            holding.remove(identifier)
+            heldRequests.remove(identifier)
+        } ?: return
+        val ctx = context() ?: return
+        enqueue(ctx, identifier, held)
+    }
+
+    private fun enqueue(ctx: Context, identifier: String, request: OneTimeWorkRequest) {
+        WorkManager.getInstance(ctx).enqueueUniqueWork(identifier, ExistingWorkPolicy.REPLACE, request)
+    }
+
     /**
      * Enqueue a wake with WorkManager. Called from Zig NIF's schedule
      * thunk (which is what Elixir's `Mob.Wake.schedule/2` reaches).
@@ -233,7 +291,7 @@ object MobWakeBridge : MobActivityAware {
         requiresCharging: Boolean,
         requiresUnmetered: Boolean
     ): Boolean {
-        val ctx = appContext ?: return false
+        val ctx = context() ?: return false
         if (trigger == "push") return false
         if (trigger != "refresh" && trigger != "processing") return false
 
@@ -255,11 +313,14 @@ object MobWakeBridge : MobActivityAware {
             builder.setConstraints(constraints)
         }
 
-        WorkManager.getInstance(ctx).enqueueUniqueWork(
-            identifier,
-            ExistingWorkPolicy.REPLACE,
-            builder.build()
-        )
+        val request = builder.build()
+        synchronized(holdLock) {
+            if (identifier in holding) {
+                heldRequests[identifier] = request
+                return true
+            }
+        }
+        enqueue(ctx, identifier, request)
         return true
     }
 
@@ -267,6 +328,8 @@ object MobWakeBridge : MobActivityAware {
     // Server-side FCM data-message convention: the identifier lives under
     // this data-map key. Mirrors iOS's userInfo["mob_wake_id"].
     const val KEY_FCM_ID = "mob_wake_id"
+
+    private const val TAG = "MobWake"
 }
 
 // mob_wake plugin — WorkManager Worker (MOB-263).
@@ -277,8 +340,10 @@ object MobWakeBridge : MobActivityAware {
 // constructor is mandatory — WorkManager reflects.
 //
 // doWork reads the identifier from inputData (put there by
-// MobWakeBridge.scheduleWork), hands off to the bridge's coroutine,
-// and returns the bridge's result verbatim.
+// MobWakeBridge.scheduleWork), starts the app's runtime if the process
+// has none (WorkManager may have started the process for this job alone),
+// hands off to the bridge's coroutine, and returns the bridge's result
+// verbatim.
 class MobWakeWorker(
     context: Context,
     params: WorkerParameters
@@ -288,12 +353,33 @@ class MobWakeWorker(
         val identifier = inputData.getString(MobWakeBridge.KEY_IDENTIFIER)
             ?: return ListenableWorker.Result.failure()
 
-        // Ensure the bridge has an app context — safe to call
-        // idempotently. WorkManager may fire us before the mob
-        // Application has run its Context setup, so we self-heal here.
-        MobWakeBridge.setAppContext(applicationContext)
+        val started = SystemClock.elapsedRealtime()
+        MobWakeBridge.holdSchedules(identifier)
+        try {
+            val ready = withContext(Dispatchers.IO) {
+                MobWakeBridge.startRuntime(applicationContext, READY_TIMEOUT_MS)
+            }
+            // The app didn't start in time (or its on_start/0 failed): nothing
+            // ran, so let WorkManager try again with backoff rather than report
+            // a failed run.
+            if (!ready) return ListenableWorker.Result.retry()
 
-        return MobWakeBridge.awaitBeamDispatch(identifier)
+            val remaining = BUDGET_MS - (SystemClock.elapsedRealtime() - started)
+            return MobWakeBridge.awaitBeamDispatch(identifier, remaining)
+        } finally {
+            MobWakeBridge.releaseSchedules(identifier)
+        }
+    }
+
+    private companion object {
+        // A bit under WorkManager's 10-minute limit for one Worker, so we
+        // surface a timeout before WorkManager stops us and mis-attributes
+        // it. The app's start counts against it.
+        const val BUDGET_MS = 9L * 60L * 1000L
+
+        // A cold start takes seconds; the first one after an install or an
+        // update also unpacks the OTP runtime.
+        const val READY_TIMEOUT_MS = 2L * 60L * 1000L
     }
 }
 
@@ -314,6 +400,11 @@ class MobWakeWorker(
 //       <action android:name="com.google.firebase.MESSAGING_EVENT" />
 //     </intent-filter>
 //   </service>
+//
+// FCM may start the process for the message alone; both callbacks run on a
+// background thread, so they start the app's runtime and wait for it there,
+// inside FCM's budget. A message that arrives before the app is ready is
+// dropped, as one that arrives before the dispatcher is set always was.
 class MobWakeFcmService : FirebaseMessagingService() {
 
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
@@ -322,10 +413,17 @@ class MobWakeFcmService : FirebaseMessagingService() {
         if (identifier.isNullOrEmpty()) return
 
         val payloadJson = JSONObject(data as Map<String, Any>).toString()
+        if (!MobWakeBridge.startRuntime(applicationContext, READY_TIMEOUT_MS)) return
         MobWakeBridge.onPushFired(identifier, payloadJson)
     }
 
     override fun onNewToken(token: String) {
+        if (!MobWakeBridge.startRuntime(applicationContext, READY_TIMEOUT_MS)) return
         MobWakeBridge.onFcmTokenRefresh(token)
+    }
+
+    private companion object {
+        // FCM gives onMessageReceived about 10 s before Android may stop it.
+        const val READY_TIMEOUT_MS = 8_000L
     }
 }
