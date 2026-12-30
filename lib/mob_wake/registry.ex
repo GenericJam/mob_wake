@@ -283,6 +283,7 @@ defmodule Mob.Wake.Registry do
 
   defp seed_from_config do
     Application.get_env(:mob_wake, :tasks, [])
+    |> Enum.reject(&invalid_identifier?/1)
     |> Enum.each(fn
       {id, mod, fun, trigger} when is_atom(id) and is_atom(mod) and is_atom(fun) ->
         :ets.insert(@table, {id, trigger, {mod, fun}, initial_state()})
@@ -299,6 +300,24 @@ defmodule Mob.Wake.Registry do
         Logger.warning("mob_wake: ignoring malformed :tasks entry: #{inspect(other)}")
     end)
   end
+
+  # Same rule as Mob.Wake.register/3: Android names schedules
+  # <identifier>#<generation>.
+  defp invalid_identifier?(entry) when is_tuple(entry) and tuple_size(entry) > 0 do
+    id = elem(entry, 0)
+
+    if is_atom(id) and not Mob.Wake.valid_identifier?(id) do
+      Logger.warning(
+        ~s(mob_wake: ignoring :tasks entry #{inspect(id)}: identifiers can't contain "#")
+      )
+
+      true
+    else
+      false
+    end
+  end
+
+  defp invalid_identifier?(_entry), do: false
 
   defp initial_state do
     %{

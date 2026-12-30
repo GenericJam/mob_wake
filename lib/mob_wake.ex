@@ -203,6 +203,12 @@ defmodule MobWake do
     platform-specific reliability signals
   * `Mob.Wake.pending/0` — inventory of pending fires
 
+  ## Delivery
+
+  At least once: make handlers idempotent. On Android a job whose process
+  dies while its handler runs is run again (unless the identifier has been
+  scheduled since, which supersedes it). Identifiers can't contain `#`.
+
   ## Requirements
 
   * mob `~> 0.9 and >= 0.9.49`; on Android, mob_dev 0.7.47+ (which

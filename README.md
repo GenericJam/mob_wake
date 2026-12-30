@@ -102,6 +102,14 @@ the job if it doesn't get there; that includes an `on_start/0` that raises
 or never returns. An FCM message waits up to 8 seconds, inside FCM's budget,
 and is dropped after that.
 
+Delivery is at least once, so make handlers idempotent: if the process dies
+while a handler runs, WorkManager runs the job again and the handler is
+called again, unless you have scheduled the identifier since (the newer
+schedule supersedes it). Scheduling an identifier while its handler runs
+(from `on_start/0` or the handler itself) never cancels the running job;
+the new schedule runs at its time, after the current handler if they
+overlap. Identifiers can't contain `#`.
+
 ## AppDelegate wiring (iOS, until MOB-265 codegen lands)
 
 Until `mob_new`'s codegen (MOB-265) writes this automatically from your `config :mob_wake, :tasks` table, add the following to your generated `ios/AppDelegate.m`:

@@ -77,6 +77,9 @@ defmodule Mob.Wake do
   * `mfa` — `{module, function}` or `{module, function, extra_args}`.
     `extra_args` is prepended when the handler is invoked.
 
+  An identifier can't contain `#`: Android names each schedule's
+  WorkManager work `<identifier>#<generation>`. Raises `ArgumentError`.
+
   Returns `:ok`.
   """
   @spec register(
@@ -86,8 +89,22 @@ defmodule Mob.Wake do
         ) :: :ok
   def register(identifier, trigger, mfa)
       when is_atom(identifier) and trigger in [:refresh, :processing, :push] do
+    validate_identifier!(identifier)
     validate_mfa!(mfa)
     WakeRegistry.put(identifier, trigger, mfa)
+  end
+
+  @doc false
+  # Shared with the `config :mob_wake, :tasks` seeding in Mob.Wake.Registry.
+  @spec valid_identifier?(atom()) :: boolean()
+  def valid_identifier?(identifier), do: not String.contains?(Atom.to_string(identifier), "#")
+
+  defp validate_identifier!(identifier) do
+    unless valid_identifier?(identifier) do
+      raise ArgumentError,
+            "mob_wake identifiers can't contain \"#\" (Android names schedules " <>
+              "<identifier>#<generation>); got #{inspect(identifier)}"
+    end
   end
 
   @doc """

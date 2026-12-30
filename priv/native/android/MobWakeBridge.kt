@@ -182,19 +182,19 @@ object MobWakeBridge : MobActivityAware {
     suspend fun awaitBeamDispatch(identifier: String, timeoutMs: Long): ListenableWorker.Result {
         val deferred = CompletableDeferred<ListenableWorker.Result>()
 
-        // putIfAbsent so a concurrent Worker for the same identifier
-        // can't overwrite an in-flight deferred. WorkManager's
-        // ExistingWorkPolicy.REPLACE normally prevents this — but
-        // during a replace, the outgoing Worker's doWork may still be
-        // running while the incoming one starts. Losing the outgoing
-        // deferred would leak it to the 9-minute timeout without ever
-        // being completed by Elixir.
-        val prior = pendingWork.putIfAbsent(identifier, deferred)
-        if (prior != null) {
-            // Existing dispatch in flight for this identifier. Tell
-            // WorkManager to retry us — by then the prior one should
-            // have completed and released the slot.
-            return ListenableWorker.Result.retry()
+        // One dispatch per identifier at a time: completeWork is keyed by
+        // identifier. A Worker that fires while another dispatches the same
+        // identifier (a schedule made during a handler, with little or no
+        // delay) waits for that one to finish and then delivers, inside its
+        // own budget, rather than going into WorkManager's exponential
+        // backoff. putIfAbsent never overwrites an in-flight deferred.
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (true) {
+            val prior = pendingWork.putIfAbsent(identifier, deferred) ?: break
+            val left = deadline - SystemClock.elapsedRealtime()
+            if (left <= 0 || withTimeoutOrNull(left) { prior.await() } == null) {
+                return ListenableWorker.Result.retry()
+            }
         }
 
         // Ship to BEAM. The Zig thunk either enif_sends immediately or
@@ -203,7 +203,8 @@ object MobWakeBridge : MobActivityAware {
         nativeDeliverWake(identifier)
 
         return try {
-            withTimeoutOrNull(timeoutMs) { deferred.await() } ?: ListenableWorker.Result.failure()
+            withTimeoutOrNull(maxOf(0L, deadline - SystemClock.elapsedRealtime())) { deferred.await() }
+                ?: ListenableWorker.Result.failure()
         } finally {
             // Clean up under try/finally so a WorkManager cancellation
             // (ExistingWorkPolicy.REPLACE by a later schedule call,
@@ -220,6 +221,9 @@ object MobWakeBridge : MobActivityAware {
             // — completeWork may already have removed it, in which case
             // this is a no-op.
             pendingWork.remove(identifier, deferred)
+            // A Worker waiting on this dispatch (see the loop above) wakes now
+            // rather than at its timeout; a no-op when Elixir completed it.
+            deferred.complete(ListenableWorker.Result.failure())
         }
     }
 
@@ -239,59 +243,56 @@ object MobWakeBridge : MobActivityAware {
         deferred.complete(ListenableWorker.Result.retry())
     }
 
-    // Each identifier has two WorkManager unique-work slots: the identifier
-    // itself (what every earlier mob_wake enqueued under) and
-    // "<identifier>#2". A schedule must replace the identifier's pending wake
-    // but never cancel a Worker that is running: one cancelled before it
-    // delivers loses the wake (the app's on_start/0, which now runs in the
-    // process a Worker started, schedules its wakes: MOB-638), one cancelled
-    // after can't report its handler's result. So a schedule goes, with
-    // REPLACE, into a slot no Worker of this process is running in, and
-    // cancels the other slot unless a Worker runs there.
+    // Schedule generations (MOB-638). A schedule must supersede the
+    // identifier's pending wake but never cancel a Worker that has fired: one
+    // cancelled before it delivers loses the wake (the app's on_start/0, which
+    // now runs in the process a Worker started, schedules its wakes), one
+    // cancelled after can't report its handler's result.
     //
-    // Invariants, which hold at every point the process can die:
-    //   * Everything a schedule asked for is in WorkManager's own store when
-    //     scheduleWork returns :ok; nothing waits in memory for a Worker.
-    //   * A running Worker's slot is never the target or the cancel of a
-    //     schedule from this process, so it runs to its own result; the one
-    //     exception is both slots running, see planSchedule.
-    //   * At most one pending wake per identifier came from a schedule (the
-    //     latest). The other slot can hold only a Worker that already fired
-    //     and hasn't finished; after process death WorkManager reruns it, as
-    //     it reruns any unfinished Worker, and it doesn't count as a pending
-    //     schedule.
-    // runningSlots lives in this process, as Workers do: a Worker that died
-    // with the process is not running, and its slot is free to replace.
-    private val slotLock = Any()
-    // slot -> the running Worker's runAttemptCount.
-    private val runningSlots = HashMap<String, Int>()
+    // Each schedule takes the identifier's next generation, stores it
+    // (SharedPreferences, committed) as the latest, and enqueues its request
+    // as unique work "<identifier>#<generation>" carrying the generation. It
+    // then cancels the previous generation's work unless a Worker for it is
+    // running in this process, plus the plain "<identifier>" earlier
+    // mob_wake releases used. A Worker that fires checks its generation
+    // against the stored latest and, when a newer schedule exists, finishes
+    // with success without delivering: the newer schedule supersedes it.
+    //
+    // Invariants, at every point the process can die:
+    //   * A schedule is in WorkManager's store, and its generation is the
+    //     stored latest, when scheduleWork returns true; nothing acknowledged
+    //     waits in memory.
+    //   * No schedule replaces or cancels a running Worker.
+    //   * Only the latest generation's wake delivers once it fires; any older
+    //     work still pending (a cancel lost to process death, a Worker that
+    //     died mid-run and is rerun after a newer schedule) finds itself stale
+    //     when it fires.
+    // Delivery is at least once: a Worker that dies mid-handler is rerun and
+    // delivers again when no newer schedule exists.
+    private val scheduleLock = Any()
+    private val runningWork = HashSet<String>() // unique-work names, this process
+    private const val PREFS = "mob_wake"
 
-    private fun slots(identifier: String) = listOf(identifier, "$identifier#2")
+    /** Unique-work name of identifier's generation; identifiers contain no '#'. */
+    internal fun workName(identifier: String, generation: Long) = "$identifier#$generation"
 
-    /** MobWakeWorker, around its run. */
-    fun workerStarted(slot: String, runAttempt: Int) {
-        synchronized(slotLock) { runningSlots[slot] = runAttempt }
+    /** Whether a Worker of generation is superseded, given the stored latest. */
+    internal fun isStale(generation: Long, latest: Long) = generation < latest
+
+    private fun latestGeneration(ctx: Context, identifier: String): Long =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(identifier, 0L)
+
+    /** MobWakeWorker, when it fires. False: superseded, finish without delivering. */
+    fun workerStarted(ctx: Context, identifier: String, workName: String, generation: Long): Boolean {
+        synchronized(scheduleLock) {
+            if (isStale(generation, latestGeneration(ctx, identifier))) return false
+            runningWork.add(workName)
+            return true
+        }
     }
 
-    fun workerFinished(slot: String) {
-        synchronized(slotLock) { runningSlots.remove(slot) }
-    }
-
-    /**
-     * The slot a schedule for identifier goes into, and the slots it cancels,
-     * given the running slots and their Workers' run attempts. Both slots can
-     * run at once after process death: WorkManager reruns the Worker that
-     * died (a later attempt) while the schedule left behind in the other slot
-     * comes due (its first attempt). A schedule then replaces the slot on its
-     * first attempt: that Worker carries the older schedule the new one
-     * supersedes, while the rerun's wake had already fired and still
-     * delivers. (Seen on the emulator: the rerun delivered with SUCCESS, the
-     * older schedule was cancelled, the new one ran at its time.)
-     */
-    internal fun planSchedule(identifier: String, running: Map<String, Int>): Pair<String, List<String>> {
-        val all = slots(identifier)
-        val target = all.firstOrNull { it !in running } ?: all.minBy { running.getValue(it) }
-        return target to all.filter { it != target && it !in running }
+    fun workerFinished(workName: String) {
+        synchronized(scheduleLock) { runningWork.remove(workName) }
     }
 
     /**
@@ -300,8 +301,8 @@ object MobWakeBridge : MobActivityAware {
      *
      * @param identifier the mob_wake task identifier. Re-enqueueing
      *   replaces the prior pending wake (Elixir's schedule/2 supersedes a
-     *   prior pending) without cancelling a running Worker: see
-     *   planSchedule for the two unique-work slots.
+     *   prior pending) without cancelling a running Worker: see the schedule
+     *   generations above.
      * @param trigger `"refresh"` or `"processing"`. `"push"` should have
      *   been rejected earlier; if it slips through we return false.
      * @param earliestDelayMs delay before eligibility (0 = ASAP).
@@ -337,22 +338,30 @@ object MobWakeBridge : MobActivityAware {
             builder.setConstraints(constraints)
         }
 
-        // Under slotLock, so each schedule's choice and enqueue happen in order
-        // against Workers starting and other schedules. Waiting for the
-        // operations' results means the request is in WorkManager's store
-        // before Elixir hears :ok (the schedule NIF runs on a dirty IO
-        // scheduler for that).
+        // Under scheduleLock, so generations, enqueues and Workers starting
+        // are ordered. The generation is committed before the enqueue and the
+        // enqueue awaited, so Elixir hears :ok only for a stored schedule (the
+        // schedule NIF runs on a dirty IO scheduler for these waits). The
+        // cancels are best effort: older work that survives one is stale when
+        // it fires.
         return try {
-            synchronized(slotLock) {
-                val (target, cancel) = planSchedule(identifier, runningSlots)
+            synchronized(scheduleLock) {
+                val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                val generation = prefs.getLong(identifier, 0L) + 1
+                prefs.edit().putLong(identifier, generation).commit()
                 val input = Data.Builder()
                     .putString(KEY_IDENTIFIER, identifier)
-                    .putString(KEY_SLOT, target)
+                    .putLong(KEY_GENERATION, generation)
                     .build()
                 val wm = WorkManager.getInstance(ctx)
-                wm.enqueueUniqueWork(target, ExistingWorkPolicy.REPLACE, builder.setInputData(input).build())
-                    .result.get()
-                cancel.forEach { wm.cancelUniqueWork(it).result.get() }
+                wm.enqueueUniqueWork(
+                    workName(identifier, generation),
+                    ExistingWorkPolicy.REPLACE,
+                    builder.setInputData(input).build()
+                ).result.get()
+                listOf(workName(identifier, generation - 1), identifier)
+                    .filter { it !in runningWork }
+                    .forEach { wm.cancelUniqueWork(it) }
             }
             true
         } catch (e: java.util.concurrent.ExecutionException) {
@@ -362,9 +371,9 @@ object MobWakeBridge : MobActivityAware {
     }
 
     const val KEY_IDENTIFIER = "mob_wake_identifier"
-    // The unique-work slot a request was enqueued under; absent in work an
-    // earlier mob_wake enqueued, which used the identifier.
-    const val KEY_SLOT = "mob_wake_slot"
+    // The schedule generation a request carries; absent (0) in work an
+    // earlier mob_wake enqueued.
+    const val KEY_GENERATION = "mob_wake_generation"
     // Server-side FCM data-message convention: the identifier lives under
     // this data-map key. Mirrors iOS's userInfo["mob_wake_id"].
     const val KEY_FCM_ID = "mob_wake_id"
@@ -393,16 +402,20 @@ class MobWakeWorker(
         val identifier = inputData.getString(MobWakeBridge.KEY_IDENTIFIER)
             ?: return ListenableWorker.Result.failure()
 
-        // Work an earlier mob_wake enqueued carries no slot: it used the
-        // identifier as its unique name.
-        val slot = inputData.getString(MobWakeBridge.KEY_SLOT) ?: identifier
+        // Work an earlier mob_wake enqueued carries no generation (0) and
+        // used the identifier as its unique name.
+        val generation = inputData.getLong(MobWakeBridge.KEY_GENERATION, 0L)
+        val name = if (generation > 0) MobWakeBridge.workName(identifier, generation) else identifier
 
         val started = SystemClock.elapsedRealtime()
-        // While this runs, a schedule for identifier (the app's on_start/0 in
-        // a process this Worker started, or the handler) goes to the other
-        // slot instead of replacing this one; see MobWakeBridge.planSchedule.
-        MobWakeBridge.workerStarted(slot, runAttemptCount)
-        Log.i("MobWake", "worker $slot fired, attempt $runAttemptCount")
+        // Fired: from here on no schedule cancels this Worker. A newer
+        // schedule made before it fired supersedes it instead; see
+        // MobWakeBridge's schedule generations.
+        if (!MobWakeBridge.workerStarted(applicationContext, identifier, name, generation)) {
+            Log.i("MobWake", "worker $name superseded by a newer schedule, not delivering")
+            return ListenableWorker.Result.success()
+        }
+        Log.i("MobWake", "worker $name fired, attempt $runAttemptCount")
         try {
             val ready = withContext(Dispatchers.IO) {
                 MobWakeBridge.startRuntime(applicationContext, READY_TIMEOUT_MS)
@@ -415,7 +428,7 @@ class MobWakeWorker(
             val remaining = BUDGET_MS - (SystemClock.elapsedRealtime() - started)
             return MobWakeBridge.awaitBeamDispatch(identifier, remaining)
         } finally {
-            MobWakeBridge.workerFinished(slot)
+            MobWakeBridge.workerFinished(name)
         }
     }
 

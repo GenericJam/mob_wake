@@ -53,6 +53,16 @@ defmodule Mob.WakeTest do
       end
     end
 
+    # Android names each schedule's work "<identifier>#<generation>", so
+    # :foo's generation 12 and :"foo#1"'s generation 2 would share a name.
+    test "rejects an identifier containing # with ArgumentError" do
+      assert_raise ArgumentError, ~r/can't contain "#"/, fn ->
+        Mob.Wake.register(:"reg_hash#1", :refresh, {TestHandlers, :echo_ok})
+      end
+
+      assert {:error, :unknown_identifier} = Mob.Wake.schedule(:"reg_hash#1")
+    end
+
     test "rejects an invalid trigger at the head clause guard" do
       id = unique_tag(:reg_bad_trig)
       # Guard failure raises FunctionClauseError — a bare atom that isn't

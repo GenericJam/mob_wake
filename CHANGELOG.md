@@ -30,17 +30,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
   Worker when the app's `on_start/0` (which now runs in the process a
   Worker started) or the handler itself scheduled the same identifier:
   before delivery the wake was lost, after it the handler's result never
-  reached WorkManager. Each identifier now has two unique-work slots (the
-  identifier, as before, and `<identifier>#2`): a schedule replaces the
-  pending wake in a slot no running Worker is using and cancels the other
-  one unless a Worker runs there, so the latest schedule still wins and a
-  running Worker always reaches its own result. `Mob.Wake.schedule/2`
-  answers `:ok` only once WorkManager has stored the request, so it
-  survives the process dying at any point after (the schedule NIF runs on
-  a dirty IO scheduler for that wait).
+  reached WorkManager. Each schedule now gets the identifier's next
+  generation, stored before it is enqueued as WorkManager work
+  `<identifier>#<generation>`; it cancels the previous generation unless
+  that one's Worker is running. A Worker whose generation is no longer the
+  latest when it fires (a cancel lost to process death, a rerun after a
+  newer schedule) finishes without delivering, so the latest schedule wins
+  and no running Worker is cancelled. `Mob.Wake.schedule/2` answers `:ok`
+  only once the request is stored, so it survives the process dying at any
+  point after (the schedule NIF runs on a dirty IO scheduler for that wait).
+- **Android: a wake that comes due while the same identifier's handler runs
+  waits for it**, then delivers, instead of returning `Result.retry()` into
+  WorkManager's exponential backoff (30 s, 60 s, …).
+- **Identifiers can't contain `#`** (`Mob.Wake.register/3` raises
+  `ArgumentError`; a `config :mob_wake, :tasks` entry is skipped with a
+  warning), since Android names schedules `<identifier>#<generation>`.
 
 ### Changed
 
+- **Delivery is at least once; handlers must be idempotent.** A Worker
+  whose process dies mid-handler is rerun by WorkManager and delivers
+  again, unless a newer schedule for the identifier exists by then.
 - Requires mob 0.9.49+ (`MobRuntime`'s native entry points and
   `Mob.App.mark_ready/0`; `mix.exs` and the manifest's `mob_version`) and,
   on Android, mob_dev 0.7.47+ (which generates `MobRuntime`; an older one
