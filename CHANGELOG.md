@@ -30,11 +30,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
   Worker when the app's `on_start/0` (which now runs in the process a
   Worker started) or the handler itself scheduled the same identifier:
   before delivery the wake was lost, after it the handler's result never
-  reached WorkManager. Such a schedule is now held (the latest wins) until
-  the Worker's handler has finished, then enqueued: after a success it runs
-  after the Worker (`APPEND_OR_REPLACE`), after a failure or retry it
-  replaces it. Every enqueue is ordered, so a held request can't supersede
-  a newer one.
+  reached WorkManager. Each identifier now has two unique-work slots (the
+  identifier, as before, and `<identifier>#2`): a schedule replaces the
+  pending wake in a slot no running Worker is using and cancels the other
+  one unless a Worker runs there, so the latest schedule still wins and a
+  running Worker always reaches its own result. `Mob.Wake.schedule/2`
+  answers `:ok` only once WorkManager has stored the request, so it
+  survives the process dying at any point after (the schedule NIF runs on
+  a dirty IO scheduler for that wait).
 
 ### Changed
 
