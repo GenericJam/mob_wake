@@ -48,7 +48,12 @@ defmodule Mob.Wake do
   † Under WorkManager's constraints; OEM battery killers may terminate
   sooner. `status/1`'s `:platform_signal` surfaces the signal.
 
-  Overrideable per-call via `dispatch/1`'s options (see below).
+  Overrideable per-call via `dispatch/1`'s options (see below), or app-wide
+  with `config :mob_wake, :timeouts, refresh: ms, processing: ms, push: ms`.
+  On Android, a job that came due while the same identifier's handler was
+  running waits for it, then delivers only if enough of its WorkManager
+  budget is left for a handler; that check assumes the default 25 s /
+  4 min, so raised `:timeouts` aren't accounted for there yet (MOB-642).
   """
 
   alias Mob.Wake.Registry, as: WakeRegistry

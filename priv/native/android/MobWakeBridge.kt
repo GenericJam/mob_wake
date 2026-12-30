@@ -197,9 +197,10 @@ object MobWakeBridge : MobActivityAware {
                 return ListenableWorker.Result.retry()
             }
             // The wait spent this Worker's budget: with less left than the
-            // handler may take, its result could arrive after the budget and
-            // be recorded as a failure. Let WorkManager run it again instead.
-            if (deadline - SystemClock.elapsedRealtime() < handlerMs) {
+            // handler may take (plus slack for Elixir to report a timed-out
+            // handler), its result could arrive after the budget and be
+            // recorded as a failure. Let WorkManager run it again instead.
+            if (deadline - SystemClock.elapsedRealtime() < handlerMs + REPORT_SLACK_MS) {
                 return ListenableWorker.Result.retry()
             }
         }
@@ -408,10 +409,12 @@ object MobWakeBridge : MobActivityAware {
     /**
      * How long a trigger's handler may run: Mob.Wake's default Elixir
      * timeouts (refresh 25 s, processing 240 s). An app that raises them in
-     * `config :mob_wake, :timeouts` isn't seen here. Work from an earlier
-     * mob_wake carries no trigger and gets the longer one.
+     * `config :mob_wake, :timeouts` isn't seen here (MOB-642). Work from an
+     * earlier mob_wake carries no trigger and gets the longer one.
      */
     fun handlerBudgetMs(trigger: String?): Long = if (trigger == "refresh") 25_000L else 240_000L
+
+    private const val REPORT_SLACK_MS = 5_000L
 
     // Server-side FCM data-message convention: the identifier lives under
     // this data-map key. Mirrors iOS's userInfo["mob_wake_id"].

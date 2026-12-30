@@ -35,7 +35,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
   only once that is stored records it as the latest; it then cancels the
   previous latest unless that one's Worker is running. A schedule that
   fails partway leaves the previous one in place and answers
-  `{:error, :submit_failed}`. A Worker whose generation is no longer the
+  `{:error, :submit_failed}`; one that fails after its work was stored may
+  still fire once, alongside the previous one. A Worker whose generation is no longer the
   latest when it fires (a cancel lost to process death, a rerun after a
   newer schedule) finishes without delivering, so the latest schedule wins
   and no running Worker is cancelled. `Mob.Wake.schedule/2` answers `:ok`
