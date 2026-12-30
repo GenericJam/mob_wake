@@ -42,7 +42,9 @@ defmodule MobWake.MixProject do
 
   defp deps do
     [
-      {:mob, "~> 0.9 and >= 0.9.15"},
+      # 0.9.49: MobRuntime (MOB-638). MOB_PATH=../mob builds against a mob
+      # checkout, which CI uses until that release is on Hex.
+      mob_dep(),
       {:mob_dev, "~> 0.7.17", only: [:dev, :test], runtime: false},
       # Code quality — Credo + ex_slop (AI-pattern checks) + jump_credo_checks,
       # mirroring mob core's pre-commit gate.
@@ -51,6 +53,13 @@ defmodule MobWake.MixProject do
       {:ex_slop, "~> 0.4.2", only: [:dev, :test], runtime: false},
       {:jump_credo_checks, "~> 0.1.0", only: [:dev, :test], runtime: false}
     ]
+  end
+
+  defp mob_dep do
+    case System.get_env("MOB_PATH") do
+      nil -> {:mob, "~> 0.9 and >= 0.9.49"}
+      path -> {:mob, path: path, override: true}
+    end
   end
 
   defp package do

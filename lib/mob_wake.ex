@@ -205,7 +205,8 @@ defmodule MobWake do
 
   ## Requirements
 
-  * mob `~> 0.9 and >= 0.9.15`
+  * mob `~> 0.9 and >= 0.9.49`; on Android, mob_dev 0.7.47+ (which
+    generates the `io.mob.plugin.MobRuntime` the worker starts the app with)
   * iOS: BackgroundTasks + UserNotifications frameworks (declared in the
     plugin manifest). BGTaskScheduler identifiers land in Info.plist
     from mob_new codegen based on `config :mob_wake, :tasks`.

@@ -19,18 +19,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
   (up to 2 minutes, off the main thread) until the app's `on_start/0` has
   returned before delivering, so a handler registered there exists; if the
   app isn't ready in time the job returns `Result.retry()`. The wait counts
-  against the worker's 9-minute dispatch budget. `MobWakeFcmService` does
-  the same for data messages and token refreshes, within 8 seconds
-  (dropped after that). `Mob.Wake.schedule/2` and `platform_signal/0` find
+  against the worker's 9-minute dispatch budget, and a start that failed in
+  the process answers at once. `MobWakeFcmService` does the same for data
+  messages and token refreshes, within 8 seconds counting the runtime's
+  setup (dropped after that). `Mob.Wake.schedule/2` and `platform_signal/0` find
   the application context through `MobRuntime` in a process another
   plugin's background entry point started.
+- **Android: scheduling an identifier while its Worker runs no longer
+  cancels that Worker.** `ExistingWorkPolicy.REPLACE` cancelled the running
+  Worker when the app's `on_start/0` (which now runs in the process a
+  Worker started) or the handler itself scheduled the same identifier:
+  before delivery the wake was lost, after it the handler's result never
+  reached WorkManager. Such a schedule is now held (the latest wins) until
+  the Worker's handler has finished, then enqueued: after a success it runs
+  after the Worker (`APPEND_OR_REPLACE`), after a failure or retry it
+  replaces it. Every enqueue is ordered, so a held request can't supersede
+  a newer one.
 
 ### Changed
 
 - Requires mob 0.9.49+ (`MobRuntime`'s native entry points and
-  `Mob.App.mark_ready/0`) and, on Android, mob_dev 0.7.47+ (which generates
-  `MobRuntime`; an older one fails the app's Android build on an unresolved
-  reference).
+  `Mob.App.mark_ready/0`; `mix.exs` and the manifest's `mob_version`) and,
+  on Android, mob_dev 0.7.47+ (which generates `MobRuntime`; an older one
+  fails the app's Android build on an unresolved reference). CI builds
+  against mob's master (`MOB_PATH=../mob`) until 0.9.49 is on Hex.
 
 ## [0.1.2] - 2026-10-09
 

@@ -1,8 +1,10 @@
 %{
   name: :mob_wake,
-  # Coarse manifest range (same as the other mob plugins); the real floor,
-  # mob >= 0.9.15 for Mob.Plugin.SelfTest, is enforced by mix.exs.
-  mob_version: "~> 0.9",
+  # mob 0.9.49: the Android worker starts the app through
+  # io.mob.plugin.MobRuntime (MOB-638), whose native entry points that mob
+  # exports; mob_dev 0.7.47+ generates the Kotlin side. mix.exs has the same
+  # floor.
+  mob_version: "~> 0.9 and >= 0.9.49",
   plugin_spec_version: 1,
   # On-device proof for `mix mob.selftest` / mob_ci: one read-only
   # platform_signal/0 round trip through the NIF (see MobWake.SelfTest).

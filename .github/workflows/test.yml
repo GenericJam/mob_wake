@@ -5,6 +5,8 @@ name: tests
 # local pre-push hook. Native code (zig/ObjC/Kotlin) is compiled by the host
 # app at deploy time, not here; the FFI-seam invariants are guarded by
 # source-level tests (see test/mob_camera_test.exs).
+# It runs against mob's master, checked out next to this repo (MOB_PATH):
+# mob_wake can require a mob that isn't on Hex yet (0.9.49, MOB-638).
 
 on:
   push:
@@ -22,6 +24,10 @@ jobs:
     runs-on: ubuntu-latest
     env:
       MIX_ENV: test
+      MOB_PATH: ../mob
+    defaults:
+      run:
+        working-directory: mob_wake
     strategy:
       fail-fast: false
       matrix:
@@ -30,6 +36,13 @@ jobs:
             otp: '28'
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: mob_wake
+
+      - uses: actions/checkout@v4
+        with:
+          repository: GenericJam/mob
+          path: mob
 
       - uses: erlef/setup-beam@v1
         with:
@@ -40,9 +53,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            deps
-            _build
-          key: mix-${{ runner.os }}-${{ matrix.elixir }}-${{ matrix.otp }}-${{ hashFiles('**/mix.lock') }}
+            mob_wake/deps
+            mob_wake/_build
+          key: mix-${{ runner.os }}-${{ matrix.elixir }}-${{ matrix.otp }}-${{ hashFiles('mob_wake/mix.lock') }}
           restore-keys: mix-${{ runner.os }}-${{ matrix.elixir }}-${{ matrix.otp }}-
 
       - run: mix deps.get

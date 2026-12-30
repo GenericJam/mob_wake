@@ -97,14 +97,17 @@ object MobWakeBridge : MobActivityAware {
      * and a native call throws UnsatisfiedLinkError (MOB-638, mob#315).
      * Waiting for on_start/0 means a handler it registers
      * (Mob.Wake.register/3) exists when the wake arrives. Blocks; call it off
-     * the main thread. False when the app didn't get there in time.
+     * the main thread. timeoutMs covers both the setup ensureStarted does on
+     * this thread (loading the library, registering the plugins) and the
+     * wait. False when the app didn't get there in time, at once when its
+     * start failed in this process.
      */
     @JvmStatic
     fun startRuntime(context: Context, timeoutMs: Long): Boolean {
         setAppContext(context)
         val started = SystemClock.elapsedRealtime()
         MobRuntime.ensureStarted(context)
-        val ready = MobRuntime.awaitReady(timeoutMs)
+        val ready = MobRuntime.awaitReady(maxOf(0L, timeoutMs - (SystemClock.elapsedRealtime() - started)))
         val waited = SystemClock.elapsedRealtime() - started
         if (ready) Log.i(TAG, "app ready after ${waited} ms") else Log.w(TAG, "app not ready after ${waited} ms")
         return ready
@@ -199,12 +202,16 @@ object MobWakeBridge : MobActivityAware {
         // queues for BEAM to drain at boot; either way the deferred
         // sits and waits until complete_task fires.
         nativeDeliverWake(identifier)
-        releaseSchedules(identifier)
 
+        var result: ListenableWorker.Result? = null
         return try {
-            val result = withTimeoutOrNull(timeoutMs) { deferred.await() }
-            result ?: ListenableWorker.Result.failure()
+            result = withTimeoutOrNull(timeoutMs) { deferred.await() } ?: ListenableWorker.Result.failure()
+            result
         } finally {
+            // The handler has finished (or the Worker gave up): a schedule held
+            // since the Worker fired can go now. After a success it runs after
+            // this Worker rather than cancelling it; see releaseSchedules.
+            releaseSchedules(identifier, afterSuccess = result is ListenableWorker.Result.Success)
             // Clean up under try/finally so a WorkManager cancellation
             // (ExistingWorkPolicy.REPLACE by a later schedule call,
             // battery-optimization kill, or coroutine cancellation for
@@ -239,12 +246,15 @@ object MobWakeBridge : MobActivityAware {
         deferred.complete(ListenableWorker.Result.retry())
     }
 
-    // Identifiers whose Worker has fired and not yet delivered: it may be
-    // starting the app (MOB-638). An app's on_start/0 commonly schedules its
-    // wakes, and REPLACE would cancel the very Worker that started the process
-    // before it delivers. A schedule for such an identifier is held and
-    // enqueued once the wake is delivered: then, as with a handler that
-    // reschedules itself, it supersedes the Worker without losing the wake.
+    // Identifiers whose Worker is running: from when it fires until its
+    // handler has finished. Enqueueing the identifier with REPLACE then would
+    // cancel that Worker: before delivery when the app's on_start/0 schedules
+    // its wakes (a Worker that started the process, MOB-638), or under a
+    // handler that schedules its own next run, whose result could then no
+    // longer reach WorkManager. A schedule for such an identifier is held
+    // (the latest one wins) and enqueued when the Worker is done.
+    // holdLock also orders every enqueue, so a held request released late
+    // can't supersede a newer schedule.
     private val holdLock = Any()
     private val holding = HashSet<String>()
     private val heldRequests = HashMap<String, OneTimeWorkRequest>()
@@ -254,18 +264,20 @@ object MobWakeBridge : MobActivityAware {
         synchronized(holdLock) { holding.add(identifier) }
     }
 
-    /** After the wake is delivered, or the Worker gives up: enqueue what was held. */
-    fun releaseSchedules(identifier: String) {
-        val held = synchronized(holdLock) {
+    /**
+     * The Worker is done with identifier: enqueue what was held. After a
+     * success the request is appended to this Worker's unique work, so it
+     * starts once this one finishes instead of cancelling it; otherwise it
+     * replaces this one (a retry or failure is superseded by the new schedule).
+     */
+    fun releaseSchedules(identifier: String, afterSuccess: Boolean) {
+        synchronized(holdLock) {
             holding.remove(identifier)
-            heldRequests.remove(identifier)
-        } ?: return
-        val ctx = context() ?: return
-        enqueue(ctx, identifier, held)
-    }
-
-    private fun enqueue(ctx: Context, identifier: String, request: OneTimeWorkRequest) {
-        WorkManager.getInstance(ctx).enqueueUniqueWork(identifier, ExistingWorkPolicy.REPLACE, request)
+            val held = heldRequests.remove(identifier) ?: return
+            val ctx = context() ?: return
+            val policy = if (afterSuccess) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.REPLACE
+            WorkManager.getInstance(ctx).enqueueUniqueWork(identifier, policy, held)
+        }
     }
 
     /**
@@ -317,10 +329,10 @@ object MobWakeBridge : MobActivityAware {
         synchronized(holdLock) {
             if (identifier in holding) {
                 heldRequests[identifier] = request
-                return true
+            } else {
+                WorkManager.getInstance(ctx).enqueueUniqueWork(identifier, ExistingWorkPolicy.REPLACE, request)
             }
         }
-        enqueue(ctx, identifier, request)
         return true
     }
 
@@ -359,15 +371,17 @@ class MobWakeWorker(
             val ready = withContext(Dispatchers.IO) {
                 MobWakeBridge.startRuntime(applicationContext, READY_TIMEOUT_MS)
             }
-            // The app didn't start in time (or its on_start/0 failed): nothing
-            // ran, so let WorkManager try again with backoff rather than report
-            // a failed run.
+            // The app didn't start in time, or its start failed in this process
+            // (awaitReady answers at once then): nothing ran, so let WorkManager
+            // try again with backoff rather than report a failed run.
             if (!ready) return ListenableWorker.Result.retry()
 
             val remaining = BUDGET_MS - (SystemClock.elapsedRealtime() - started)
             return MobWakeBridge.awaitBeamDispatch(identifier, remaining)
         } finally {
-            MobWakeBridge.releaseSchedules(identifier)
+            // A no-op after awaitBeamDispatch released them; here for the
+            // paths that never reach it (not ready, a cancelled start).
+            MobWakeBridge.releaseSchedules(identifier, afterSuccess = false)
         }
     }
 
